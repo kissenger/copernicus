@@ -1,0 +1,13 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "type": "command",
+        "windows": {
+          "command": "powershell -ExecutionPolicy Bypass -File ./.github/hooks/block-auto-python-runs.ps1"
+        },
+        "timeout": 10
+      }
+    ]
+  }
+}

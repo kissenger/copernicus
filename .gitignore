@@ -1,0 +1,20 @@
+# Secrets
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+
+# Data files
+_raw/
+_processed/
+_results/
+*.png
+*.mp4g
+*.gif
+
+# The idea is that these files can be reproduced from raw data and scripts
+*.nc
+*.gpkg
