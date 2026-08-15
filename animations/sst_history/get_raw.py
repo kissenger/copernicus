@@ -8,8 +8,8 @@ from copernicusmarine.catalogue_parser.models import DatasetNotFound
 from dotenv import load_dotenv
 
 
-DEFAULT_MY_DATASET_ID = "cmems_obs-sst_atl_phy_my_l3s_P1D-m"
-DEFAULT_NRT_DATASET_ID = "cmems_obs-sst_atl_phy_nrt_l3s_P1D-m"
+DEFAULT_MY_DATASET_ID = "cmems-IFREMER-ATL-SST-L4-REP-OBS_FULL_TIME_SERIE"
+DEFAULT_NRT_DATASET_ID = "IFREMER-ATL-SST-L4-NRT-OBS_FULL_TIME_SERIE"
 DEFAULT_VARIABLE = "sea_surface_temperature"
 
 DEFAULT_BOUNDS = {

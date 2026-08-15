@@ -10,26 +10,42 @@ from matplotlib import pyplot as plt
 
 
 SERVER_DIR = Path(__file__).resolve().parent
+WORKSPACE_ROOT = SERVER_DIR.parents[2]
 PROCESSED_FILE = SERVER_DIR / "uk_sst_monthly_continuous_series__degc.nc"
 OUTPUT_PNG = SERVER_DIR / "uk_sst_radial_static_server.png"
-LOGO_PATH = SERVER_DIR / "_assets" / "snround.png"
+LOGO_CANDIDATES = [
+    SERVER_DIR / "_assets" / "snround.png",
+    WORKSPACE_ROOT / "_assets" / "snround.png",
+]
 
-FIGURE_SIZE = (7.2, 12.8)
-PLOT_AXES_RECT = [0.08, 0.34, 0.84, 0.52]
-TITLE_Y = 0.92
-SUBTITLE_Y = 0.875
-FOOTER_Y = 0.15
+FIGURE_SIZE = (13.6, 7.65)
+PLOT_AXES_RECT = [0.10, 0.12, 0.66, 0.68]
+TITLE_Y = 0.93
+SOURCE_Y = 0.008
+SOURCE_REFERENCE = (
+    "Source datasets: IFREMER ATL SST L4 REP (doi: 10.48670/moi-00153) | "
+    "NRT (doi: 10.48670/moi-00152)"
+)
 
 
 def _add_logo(fig: plt.Figure) -> None:
-    if not LOGO_PATH.exists():
-        return
-    try:
-        logo_img = plt.imread(str(LOGO_PATH))
-    except Exception:
+    logo_path = next((path for path in LOGO_CANDIDATES if path.exists()), None)
+    if logo_path is None:
+        searched = ", ".join(str(path) for path in LOGO_CANDIDATES)
+        print(f"Logo not rendered: no logo file found. Searched: {searched}")
         return
 
-    logo_ax = fig.add_axes([0.07, 0.06, 0.24, 0.24], zorder=10)
+    try:
+        logo_img = plt.imread(str(logo_path))
+    except Exception as exc:
+        print(f"Logo not rendered: failed to read {logo_path} ({exc})")
+        return
+
+    logo_w = 0.1625
+    logo_h = 0.1625
+    # Shift left while staying inside the existing tight-content envelope.
+    logo_left_x = 0.16
+    logo_ax = fig.add_axes([logo_left_x, 0.03, logo_w, logo_h], zorder=10)
     logo_ax.imshow(logo_img)
     logo_ax.axis("off")
 
@@ -127,37 +143,33 @@ def main() -> None:
     )
 
     fig.text(
-        0.5,
+        0.43,
         TITLE_Y,
         "Coastal Sea Surface Temperature\nTrend around Britain and Ireland",
         ha="center",
         va="center",
-        fontsize=24,
+        fontsize=23,
         fontweight="bold",
         color="#3c3128",
     )
     fig.text(
-        0.5,
-        SUBTITLE_Y,
-        f"Data through {times[-1].strftime('%Y-%m')} | Source: local processed monthly series",
+        0.43,
+        SOURCE_Y,
+        SOURCE_REFERENCE,
         ha="center",
         va="center",
-        fontsize=11,
+        fontsize=9.8,
         color="#5f6f7f",
-    )
-    fig.text(
-        0.5,
-        FOOTER_Y,
-        "Server static plot render (no raw-data cache required)",
-        ha="center",
-        va="center",
-        fontsize=10,
-        color="#6d7a86",
     )
 
     _add_logo(fig)
 
-    fig.savefig(OUTPUT_PNG, bbox_inches="tight", facecolor=fig.get_facecolor())
+    fig.savefig(
+        OUTPUT_PNG,
+        facecolor=fig.get_facecolor(),
+        bbox_inches="tight",
+        pad_inches=0.05,
+    )
     plt.close(fig)
     print(f"Wrote: {OUTPUT_PNG}")
 

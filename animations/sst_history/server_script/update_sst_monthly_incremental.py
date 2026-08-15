@@ -5,25 +5,22 @@ import os
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
+import hashlib
 
 import copernicusmarine
 import numpy as np
 import pandas as pd
 import xarray as xr
 from dotenv import load_dotenv
-from matplotlib.path import Path as MplPath
-from scipy.ndimage import distance_transform_edt
 
 
 SERVER_DIR = Path(__file__).resolve().parent
-SST_HISTORY_DIR = SERVER_DIR.parent
-BASE_DIR = SST_HISTORY_DIR.parent.parent
-BOUNDARIES_DIR = BASE_DIR / "_mapdata" / "boundaries"
 PROCESSED_FILE = SERVER_DIR / "uk_sst_monthly_continuous_series__degc.nc"
 DIAGNOSTICS_FILE = SERVER_DIR / "incremental_update_diagnostics.json"
+MASK_CACHE_FILE = SERVER_DIR / "coastal_masks.npz"
 
-MY_DATASET_ID = "cmems_obs-sst_atl_phy_my_l3s_P1D-m"
-NRT_DATASET_ID = "cmems_obs-sst_atl_phy_nrt_l3s_P1D-m"
+MY_DATASET_ID = "cmems-IFREMER-ATL-SST-L4-REP-OBS_FULL_TIME_SERIE"
+NRT_DATASET_ID = "IFREMER-ATL-SST-L4-NRT-OBS_FULL_TIME_SERIE"
 VARIABLE_NAME = "sea_surface_temperature"
 
 MINIMUM_LONGITUDE = -12.0
@@ -32,9 +29,9 @@ MINIMUM_LATITUDE = 48.0
 MAXIMUM_LATITUDE = 62.5
 
 COASTAL_DISTANCE_CELLS = 2
-INITIAL_LOOKBACK_MONTHS = 18
-LOOKBACK_GROWTH_STEP_MONTHS = 6
-MAX_LOOKBACK_MONTHS = 60
+INITIAL_LOOKBACK_MONTHS = 12
+LOOKBACK_GROWTH_STEP_MONTHS = 3
+MAX_LOOKBACK_MONTHS = 36
 MIN_OVERLAP_MONTHS = 6
 
 
@@ -59,67 +56,56 @@ def _to_celsius(data_array: xr.DataArray) -> xr.DataArray:
     return data_array
 
 
-def _load_boundary_polygons(boundaries_dir: Path) -> list[np.ndarray]:
-    import shapefile
-
-    boundary_files = [
-        boundaries_dir / "Great Britain" / "gb.shp",
-        boundaries_dir / "Ireland" / "ie.shp",
-    ]
-
-    polygons: list[np.ndarray] = []
-    for shp_path in boundary_files:
-        if not shp_path.exists():
-            continue
-        reader = shapefile.Reader(str(shp_path))
-        for shape in reader.shapes():
-            points = np.asarray(shape.points, dtype=np.float64)
-            if points.size == 0:
-                continue
-            parts = list(shape.parts) + [len(points)]
-            for idx in range(len(parts) - 1):
-                ring = points[parts[idx]:parts[idx + 1]]
-                if ring.shape[0] >= 3:
-                    polygons.append(ring)
-    if not polygons:
-        raise FileNotFoundError(f"No valid boundary polygons loaded from {boundaries_dir}")
-    return polygons
-
-
-def _build_land_mask(polygons: list[np.ndarray], lats: np.ndarray, lons: np.ndarray) -> np.ndarray:
-    mesh_lons, mesh_lats = np.meshgrid(lons, lats)
-    points = np.column_stack([mesh_lons.ravel(), mesh_lats.ravel()])
-
-    land_flat = np.zeros(points.shape[0], dtype=bool)
-    for polygon in polygons:
-        path = MplPath(polygon)
-        land_flat |= path.contains_points(points)
-
-    return land_flat.reshape(mesh_lats.shape)
-
-
-def _build_coastal_selection_mask(data_array: xr.DataArray, polygons: list[np.ndarray], distance_cells: int) -> xr.DataArray:
+def _grid_signature(data_array: xr.DataArray, distance_cells: int) -> str:
     lat_dim = _find_dim_name(data_array, "lat")
     lon_dim = _find_dim_name(data_array, "lon")
-    time_dim = _find_dim_name(data_array, "time")
+    lats = np.asarray(data_array[lat_dim].values, dtype=np.float64)
+    lons = np.asarray(data_array[lon_dim].values, dtype=np.float64)
+    payload = (
+        f"d={int(distance_cells)}|"
+        f"lat={lats.size}:{float(lats[0]):.8f}:{float(lats[-1]):.8f}|"
+        f"lon={lons.size}:{float(lons[0]):.8f}:{float(lons[-1]):.8f}"
+    )
+    return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:16]
 
-    lats = data_array[lat_dim].values
-    lons = data_array[lon_dim].values
 
-    land_mask = _build_land_mask(polygons, lats, lons)
-    ocean_mask = ~land_mask
-    distance_to_land = distance_transform_edt(ocean_mask)
-    coastal_mask = ocean_mask & (distance_to_land <= float(distance_cells))
+def _load_mask_from_cache(signature: str) -> np.ndarray | None:
+    if not MASK_CACHE_FILE.exists():
+        return None
+    try:
+        with np.load(MASK_CACHE_FILE, allow_pickle=False) as cache:
+            key = f"mask_{signature}"
+            if key not in cache:
+                return None
+            return cache[key].astype(bool)
+    except Exception:
+        return None
 
-    valid_any = data_array.notnull().any(dim=time_dim).values
-    selected = coastal_mask & valid_any
 
-    return xr.DataArray(
-        selected,
+def _get_coastal_selection_mask_from_cache(data_array: xr.DataArray, distance_cells: int) -> tuple[xr.DataArray, str]:
+    lat_dim = _find_dim_name(data_array, "lat")
+    lon_dim = _find_dim_name(data_array, "lon")
+    signature = _grid_signature(data_array, distance_cells)
+    cached_mask = _load_mask_from_cache(signature)
+    if cached_mask is None:
+        raise FileNotFoundError(
+            f"No cached coastal mask for grid signature {signature}. "
+            f"Build {MASK_CACHE_FILE.name} first using build_coastal_mask_cache.py."
+        )
+
+    if cached_mask.shape != (data_array.sizes[lat_dim], data_array.sizes[lon_dim]):
+        raise ValueError(
+            f"Cached mask shape {cached_mask.shape} does not match data grid "
+            f"({data_array.sizes[lat_dim]}, {data_array.sizes[lon_dim]})."
+        )
+
+    mask_da = xr.DataArray(
+        cached_mask.astype(bool),
         dims=(lat_dim, lon_dim),
         coords={lat_dim: data_array[lat_dim], lon_dim: data_array[lon_dim]},
         name="coastal_selected_mask",
     )
+    return mask_da, signature
 
 
 def _area_mean_series_low_memory(data_array: xr.DataArray, selection_mask: xr.DataArray) -> xr.DataArray:
@@ -208,6 +194,23 @@ def _stitch_monthly(my_monthly: xr.DataArray, nrt_monthly: xr.DataArray) -> tupl
     return stitched, diagnostics
 
 
+def _save_processed_monthly(monthly: xr.DataArray, output_path: Path) -> None:
+    arr = monthly.astype(np.float32)
+    arr.attrs["units"] = "degC"
+    arr.name = "uk_sst_monthly_mean_continuous_degC"
+    arr.to_netcdf(
+        output_path,
+        encoding={
+            arr.name: {
+                "dtype": "float32",
+                "zlib": True,
+                "complevel": 4,
+                "shuffle": True,
+            }
+        },
+    )
+
+
 def _download_subset_to_file(
     dataset_id: str,
     output_file: Path,
@@ -258,7 +261,6 @@ def _run_refresh_window(
     my_start: pd.Timestamp,
     end_month: pd.Timestamp,
     bounds: dict[str, float],
-    polygons: list[np.ndarray],
 ) -> tuple[xr.DataArray, dict]:
     with tempfile.TemporaryDirectory(prefix="sst_server_update_") as tmp:
         tmp_dir = Path(tmp)
@@ -276,8 +278,8 @@ def _run_refresh_window(
         my_var = _to_celsius(ds_my[VARIABLE_NAME])
         nrt_var = _to_celsius(ds_nrt[VARIABLE_NAME])
 
-        my_mask = _build_coastal_selection_mask(my_var, polygons, COASTAL_DISTANCE_CELLS)
-        nrt_mask = _build_coastal_selection_mask(nrt_var, polygons, COASTAL_DISTANCE_CELLS)
+        my_mask, my_mask_signature = _get_coastal_selection_mask_from_cache(my_var, COASTAL_DISTANCE_CELLS)
+        nrt_mask, nrt_mask_signature = _get_coastal_selection_mask_from_cache(nrt_var, COASTAL_DISTANCE_CELLS)
 
         my_series = _area_mean_series_low_memory(my_var, my_mask)
         nrt_series = _area_mean_series_low_memory(nrt_var, nrt_mask)
@@ -285,11 +287,14 @@ def _run_refresh_window(
         my_monthly = _to_monthly_mean(my_series)
         nrt_monthly = _to_monthly_mean(nrt_series)
         stitched_tail, diag = _stitch_monthly(my_monthly, nrt_monthly)
+        diag["my_mask_signature"] = my_mask_signature
+        diag["nrt_mask_signature"] = nrt_mask_signature
+        diag["mask_cache_file"] = str(MASK_CACHE_FILE)
         return stitched_tail, diag
 
 
 def main() -> None:
-    load_dotenv(BASE_DIR / ".env")
+    load_dotenv()
 
     if not PROCESSED_FILE.exists():
         raise FileNotFoundError(
@@ -311,7 +316,11 @@ def main() -> None:
     end_month = pd.Timestamp.utcnow().to_period("M").to_timestamp() + pd.offsets.MonthEnd(0)
 
     _login()
-    polygons = _load_boundary_polygons(BOUNDARIES_DIR)
+
+    if not MASK_CACHE_FILE.exists():
+        raise FileNotFoundError(
+            f"Missing {MASK_CACHE_FILE}. Build it first using build_coastal_mask_cache.py."
+        )
 
     attempt_diag: dict[str, object] = {}
     stitched_tail: xr.DataArray | None = None
@@ -319,7 +328,7 @@ def main() -> None:
     lookback = INITIAL_LOOKBACK_MONTHS
     while lookback <= MAX_LOOKBACK_MONTHS:
         refresh_start = max(existing_start, existing_end - pd.DateOffset(months=lookback))
-        tail, diag = _run_refresh_window(refresh_start, end_month, bounds, polygons)
+        tail, diag = _run_refresh_window(refresh_start, end_month, bounds)
         overlap_count = int(diag["overlap_month_count"])
 
         attempt_diag = {
@@ -338,7 +347,7 @@ def main() -> None:
         raise RuntimeError("Incremental refresh failed to produce any stitched tail series.")
 
     updated = _merge_with_existing(existing, stitched_tail)
-    updated.to_netcdf(PROCESSED_FILE)
+    _save_processed_monthly(updated, PROCESSED_FILE)
 
     diagnostics = {
         "updated_at_utc": datetime.now(timezone.utc).isoformat(),
@@ -347,6 +356,7 @@ def main() -> None:
         "existing_end_before_update": existing_end.strftime("%Y-%m"),
         "updated_end_after_update": pd.Timestamp(updated["time"].values.max()).strftime("%Y-%m"),
         "coastal_distance_cells": int(COASTAL_DISTANCE_CELLS),
+        "mask_cache_file": str(MASK_CACHE_FILE),
         "bounds": bounds,
         "window_attempt": attempt_diag,
     }

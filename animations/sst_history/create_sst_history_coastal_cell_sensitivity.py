@@ -223,15 +223,26 @@ def _summarize_distance_sensitivity(
     output_dir: Path,
 ) -> None:
     rows = pd.DataFrame([asdict(row) for row in summary_rows]).sort_values("distance_cells")
-    baseline_mean = float(rows.loc[rows["distance_cells"] == rows["distance_cells"].min(), "stitched_mean_degC"].iloc[0])
-    baseline_july_mean = float(rows.loc[rows["distance_cells"] == rows["distance_cells"].min(), "july_mean_degC"].iloc[0])
+
+    valid_baseline = rows[
+        rows["stitched_mean_degC"].notna()
+        & rows["july_mean_degC"].notna()
+        & (rows["my_selected_cell_count"] > 0)
+        & (rows["nrt_selected_cell_count"] > 0)
+    ]
+    if valid_baseline.empty:
+        raise RuntimeError("No valid sensitivity rows were produced; cannot compute baseline deltas.")
+
+    baseline_distance = int(valid_baseline["distance_cells"].iloc[0])
+    baseline_mean = float(valid_baseline["stitched_mean_degC"].iloc[0])
+    baseline_july_mean = float(valid_baseline["july_mean_degC"].iloc[0])
 
     rows["delta_mean_vs_baseline_degC"] = rows["stitched_mean_degC"] - baseline_mean
     rows["delta_july_mean_vs_baseline_degC"] = rows["july_mean_degC"] - baseline_july_mean
 
     rows.to_csv(output_dir / SUMMARY_CSV.name, index=False)
 
-    month_index = monthly_by_distance[min(monthly_by_distance)].index
+    month_index = pd.to_datetime(monthly_by_distance[baseline_distance]["time"].values)
     fig, axes = plt.subplots(2, 1, figsize=(12.5, 10.0), dpi=180, constrained_layout=True)
     fig.patch.set_facecolor("#f6f3eb")
 
@@ -261,13 +272,13 @@ def _summarize_distance_sensitivity(
     plt.close(fig)
 
     report = {
-        "baseline_distance_cells": int(rows["distance_cells"].min()),
+        "baseline_distance_cells": baseline_distance,
         "distance_values": rows["distance_cells"].tolist(),
         "max_selected_cell_count": int(rows[["my_selected_cell_count", "nrt_selected_cell_count"]].to_numpy().max()),
         "min_selected_cell_count": int(rows[["my_selected_cell_count", "nrt_selected_cell_count"]].to_numpy().min()),
         "max_mean_delta_degC": float(rows["delta_mean_vs_baseline_degC"].abs().max()),
         "max_july_delta_degC": float(rows["delta_july_mean_vs_baseline_degC"].abs().max()),
-        "baseline_months": [str(m) for m in month_index[:3].astype(str).tolist()],
+        "baseline_months": [pd.Timestamp(m).strftime("%Y-%m") for m in month_index[:3]],
     }
     (output_dir / DETAILS_JSON.name).write_text(json.dumps(report, indent=2), encoding="utf-8")
 
